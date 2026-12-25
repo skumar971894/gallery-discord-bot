@@ -11,6 +11,8 @@ WEBHOOK_URL = os.environ["DISCORD_WEBHOOK_URL"]
 PAGES_FILE = Path("pages.txt")
 SEEN_FILE = Path("seen.json")
 
+HEADERS = {"User-Agent": "PersonalGalleryLinkBot/1.0"}
+
 
 def load_seen():
     if not SEEN_FILE.exists():
@@ -32,7 +34,6 @@ def save_seen(seen):
 
 
 def is_http_url(value):
-    """Return True if value is a valid-looking HTTP or HTTPS URL."""
     try:
         parsed = urlparse(value)
         return parsed.scheme in {"http", "https"} and bool(parsed.netloc)
@@ -44,50 +45,68 @@ def extract_image_urls(page_url):
     if not is_http_url(page_url):
         raise ValueError(f"Invalid page URL: {page_url!r}")
 
-    response = requests.get(
-        page_url,
-        headers={"User-Agent": "PersonalGalleryLinkBot/1.0"},
-        timeout=20,
-    )
+    response = requests.get(page_url, headers=HEADERS, timeout=20)
     response.raise_for_status()
 
     soup = BeautifulSoup(response.text, "html.parser")
     image_urls = set()
 
-    for img in soup.select("img[src], img[data-src]"):
-        raw_url = (img.get("src") or img.get("data-src") or "").strip()
+    # Check common regular and lazy-loaded image attributes.
+    image_attributes = (
+        "src",
+        "data-src",
+        "data-original",
+        "data-lazy-src",
+        "data-url",
+    )
 
-        # Skip missing values and non-HTTP image sources.
-        if not raw_url or raw_url.startswith(("data:", "blob:", "#")):
-            continue
+    for img in soup.find_all("img"):
+        for attribute in image_attributes:
+            raw_url = (img.get(attribute) or "").strip()
 
-        image_url = urljoin(page_url, raw_url)
+            if not raw_url or raw_url.startswith(("data:", "blob:", "#")):
+                continue
 
-        if is_http_url(image_url):
-            image_urls.add(image_url)
-        else:
-            print(f"Skipping invalid image URL {raw_url!r} on {page_url}")
+            image_url = urljoin(page_url, raw_url)
+            if is_http_url(image_url):
+                image_urls.add(image_url)
+
+        # Some sites store multiple image URLs in srcset.
+        for attribute in ("srcset", "data-srcset"):
+            srcset = (img.get(attribute) or "").strip()
+            for entry in srcset.split(","):
+                raw_url = entry.strip().split(" ")[0]
+                if not raw_url or raw_url.startswith(("data:", "blob:", "#")):
+                    continue
+
+                image_url = urljoin(page_url, raw_url)
+                if is_http_url(image_url):
+                    image_urls.add(image_url)
 
     return image_urls
 
 
-def post_to_discord(image_url, source_page):
+def post_to_discord(image_url):
+    image_response = requests.get(image_url, headers=HEADERS, timeout=30)
+    image_response.raise_for_status()
+
+    filename = Path(urlparse(image_url).path).name or "image.jpg"
+    content_type = image_response.headers.get(
+        "Content-Type", "application/octet-stream"
+    )
+
+    # Upload the image as an attachment, with no embed or message text.
     response = requests.post(
         WEBHOOK_URL,
-        json={
-            "embeds": [
-                {
-                    "title": "New image link",
-                    "url": source_page,
-                    "description": (
-                        f"[Open image]({image_url}) · "
-                        f"[Open source page]({source_page})"
-                    ),
-                    "image": {"url": image_url},
-                }
-            ]
+        files={
+            "files[0]": (
+                filename,
+                image_response.content,
+                content_type,
+            )
         },
-        timeout=20,
+        data={"payload_json": json.dumps({"embeds": []})},
+        timeout=30,
     )
     response.raise_for_status()
 
@@ -120,14 +139,18 @@ def main():
             print(f"Could not process {page_url}: {error}")
             continue
 
+        if not image_urls:
+            print(f"No images found on {page_url}")
+            continue
+
         for image_url in sorted(image_urls):
             if image_url in seen:
                 continue
 
             try:
-                post_to_discord(image_url, page_url)
+                post_to_discord(image_url)
             except requests.RequestException as error:
-                print(f"Could not post {image_url} to Discord: {error}")
+                print(f"Could not upload {image_url}: {error}")
                 continue
 
             seen.add(image_url)
