@@ -106,7 +106,12 @@ def post_to_discord(image_url):
     if content_type not in EXTENSIONS or len(image.content) > MAX_BYTES:
         print(f"Skipping (unsupported type or too large): {image_url}")
         return False
-
+        
+    width, height = Image.open(BytesIO(image.content)).size
+    if min(width, height) < 800:
+        print(f"Skipping small image {width}x{height}: {image_url}")
+        return False
+    
     stem = Path(urlparse(image_url).path).stem[:80] or "image"
     filename = stem + EXTENSIONS[content_type]
 
