@@ -8,9 +8,9 @@ from bs4 import BeautifulSoup
 
 import bot  # reuses the functions in bot.py
 
-MAX_PAGES = 30   # pages visited per run
+MAX_PAGES = 3   # pages visited per run
 MAX_DEPTH = 2    # clicks away from a start page
-MAX_POSTS = 50   # uploads per run
+MAX_POSTS = 5   # uploads per run
 DELAY = 2        # seconds between pages
 SKIP = (".jpg", ".jpeg", ".png", ".gif", ".webp", ".zip", ".pdf", ".mp4")
 
