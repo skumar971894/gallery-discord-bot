@@ -1,161 +1,103 @@
-import json
-import os
 import time
-from pathlib import Path
-from urllib.parse import urljoin, urlparse
+from collections import deque
+from urllib.parse import urldefrag, urljoin, urlparse
+from urllib.robotparser import RobotFileParser
 
 import requests
 from bs4 import BeautifulSoup
 
-WEBHOOK_URL = os.environ["DISCORD_WEBHOOK_URL"]
-PAGES_FILE = Path("pages.txt")
-SEEN_FILE = Path("seen.json")
+import bot  # reuses the functions in bot.py
 
-HEADERS = {"User-Agent": "PersonalGalleryLinkBot/1.0"}
+MAX_PAGES = 30   # pages visited per run
+MAX_DEPTH = 2    # clicks away from a start page
+MAX_POSTS = 50   # uploads per run
+DELAY = 2        # seconds between pages
+SKIP = (".jpg", ".jpeg", ".png", ".gif", ".webp", ".zip", ".pdf", ".mp4")
 
-
-def load_seen():
-    if not SEEN_FILE.exists():
-        return set()
-
-    try:
-        data = json.loads(SEEN_FILE.read_text(encoding="utf-8"))
-        return set(data) if isinstance(data, list) else set()
-    except (json.JSONDecodeError, OSError) as error:
-        print(f"Could not read {SEEN_FILE}: {error}")
-        return set()
+robots = {}
 
 
-def save_seen(seen):
-    SEEN_FILE.write_text(
-        json.dumps(sorted(seen), indent=2),
-        encoding="utf-8",
-    )
+def allowed(url):
+    parts = urlparse(url)
+    root = f"{parts.scheme}://{parts.netloc}"
+    if root not in robots:
+        parser = RobotFileParser()
+        try:
+            r = requests.get(root + "/robots.txt", headers=bot.HEADERS, timeout=20)
+            if r.status_code >= 500 or r.status_code in (401, 403):
+                parser.disallow_all = True
+            else:
+                parser.parse(r.text.splitlines() if r.ok else [])
+        except requests.RequestException:
+            parser.disallow_all = True
+        robots[root] = parser
+    return robots[root].can_fetch(bot.HEADERS["User-Agent"], url)
 
 
-def is_http_url(value):
-    try:
-        parsed = urlparse(value)
-        return parsed.scheme in {"http", "https"} and bool(parsed.netloc)
-    except ValueError:
-        return False
-
-
-def extract_image_urls(page_url):
-    if not is_http_url(page_url):
-        raise ValueError(f"Invalid page URL: {page_url!r}")
-
-    response = requests.get(page_url, headers=HEADERS, timeout=20)
-    response.raise_for_status()
-
-    soup = BeautifulSoup(response.text, "html.parser")
-    image_urls = set()
-
-    # Check common regular and lazy-loaded image attributes.
-    image_attributes = (
-        "src",
-        "data-src",
-        "data-original",
-        "data-lazy-src",
-        "data-url",
-    )
-
-    for img in soup.find_all("img"):
-        for attribute in image_attributes:
-            raw_url = (img.get(attribute) or "").strip()
-
-            if not raw_url or raw_url.startswith(("data:", "blob:", "#")):
-                continue
-
-            image_url = urljoin(page_url, raw_url)
-            if is_http_url(image_url):
-                image_urls.add(image_url)
-
-        # Some sites store multiple image URLs in srcset.
-        for attribute in ("srcset", "data-srcset"):
-            srcset = (img.get(attribute) or "").strip()
-            for entry in srcset.split(","):
-                raw_url = entry.strip().split(" ")[0]
-                if not raw_url or raw_url.startswith(("data:", "blob:", "#")):
-                    continue
-
-                image_url = urljoin(page_url, raw_url)
-                if is_http_url(image_url):
-                    image_urls.add(image_url)
-
-    return image_urls
-
-
-def post_to_discord(image_url):
-    image_response = requests.get(image_url, headers=HEADERS, timeout=30)
-    image_response.raise_for_status()
-
-    filename = Path(urlparse(image_url).path).name or "image.jpg"
-    content_type = image_response.headers.get(
-        "Content-Type", "application/octet-stream"
-    )
-
-    # Upload the image as an attachment, with no embed or message text.
-    response = requests.post(
-        WEBHOOK_URL,
-        files={
-            "files[0]": (
-                filename,
-                image_response.content,
-                content_type,
-            )
-        },
-        data={"payload_json": json.dumps({"embeds": []})},
-        timeout=30,
-    )
-    response.raise_for_status()
+def find_links(url):
+    r = requests.get(url, headers=bot.HEADERS, timeout=20)
+    r.raise_for_status()
+    soup = BeautifulSoup(r.text, "html.parser")
+    host = urlparse(url).netloc
+    for a in soup.find_all("a", href=True):
+        link = urldefrag(urljoin(url, a["href"]))[0]
+        parts = urlparse(link)
+        if (bot.is_http_url(link) and parts.netloc == host
+                and not parts.path.lower().endswith(SKIP)):
+            yield link
 
 
 def main():
-    if not WEBHOOK_URL.strip():
-        raise RuntimeError("DISCORD_WEBHOOK_URL is empty")
+    if not bot.WEBHOOK_URL:
+        raise RuntimeError("DISCORD_WEBHOOK_URL is not set")
 
-    if not PAGES_FILE.exists():
-        raise FileNotFoundError(f"Could not find {PAGES_FILE}")
-
-    seen = load_seen()
-
-    pages = [
+    seen = bot.load_seen()
+    starts = [
         line.strip()
-        for line in PAGES_FILE.read_text(encoding="utf-8").splitlines()
-        if line.strip() and not line.lstrip().startswith("#")
+        for line in bot.PAGES_FILE.read_text(encoding="utf-8").splitlines()
+        if bot.is_http_url(line.strip())
     ]
+    queue = deque((url, 0) for url in starts)
+    queued = set(starts)
+    visited = posted = 0
 
-    for page_url in pages:
-        if not is_http_url(page_url):
-            print(f"Skipping invalid page URL: {page_url!r}")
+    while queue and visited < MAX_PAGES and posted < MAX_POSTS:
+        page, depth = queue.popleft()
+        if not allowed(page):
+            print(f"Blocked by robots.txt: {page}")
             continue
 
-        print(f"Processing page: {page_url}")
-
+        visited += 1
+        print(f"Visiting: {page}")
+        time.sleep(DELAY)
         try:
-            image_urls = extract_image_urls(page_url)
-        except (requests.RequestException, ValueError) as error:
-            print(f"Could not process {page_url}: {error}")
+            images = bot.extract_image_urls(page)
+            links = list(find_links(page)) if depth < MAX_DEPTH else []
+        except requests.RequestException as error:
+            print(f"Could not read {page}: {error}")
             continue
 
-        if not image_urls:
-            print(f"No images found on {page_url}")
-            continue
+        for link in links:
+            if link not in queued:
+                queued.add(link)
+                queue.append((link, depth + 1))
 
-        for image_url in sorted(image_urls):
-            if image_url in seen:
+        for image in sorted(images - seen):
+            if posted >= MAX_POSTS:
+                break
+            if not allowed(image):
                 continue
-
+            time.sleep(DELAY)
             try:
-                post_to_discord(image_url)
+                sent = bot.post_to_discord(image)
             except requests.RequestException as error:
-                print(f"Could not upload {image_url}: {error}")
+                print(f"Could not upload an image: {image} ({type(error).__name__})")
                 continue
+            posted += sent
+            seen.add(image)
+            bot.save_seen(seen)
 
-            seen.add(image_url)
-            save_seen(seen)
-            time.sleep(2)
+    print(f"Done: {visited} pages, {posted} images posted")
 
 
 if __name__ == "__main__":
